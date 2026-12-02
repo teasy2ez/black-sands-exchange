@@ -1,5 +1,36 @@
 # Black Sands Exchange (BSE) Platform
 
+## Local development without Discord
+
+Requires Node.js 20 or later. From the repository folder in PowerShell:
+
+```powershell
+npm.cmd ci
+npm.cmd run dev:demo
+```
+
+Open **http://localhost:8787/**. No `.dev.vars`, Discord account, or cloud credentials are needed.
+The demo signs you in as **Sandwarden**, a sample officer. The **LOCAL DEMO** bar lets you
+switch between officer, member, and guest sessions. Use the existing **Officer Mode** toggle
+to open Officer Hall. Sample wallets, bounties, and a pending claim are included.
+
+Changes and demo backups persist locally under `.wrangler/demo/` across restarts.
+**Reset sample data** clears only this demo's local records and restores the sample guild.
+Discord messaging, role changes, and live Battle.net lookups are disconnected. The demo
+uses a separate entry point and configuration; real credentials in `.dev.vars` are ignored
+by the demo app. `npm.cmd run deploy` continues to use the production entry point.
+
+If another dev server already uses port 8787, stop it with Ctrl+C first, or run:
+
+```powershell
+npm.cmd run dev:demo -- --port 8788
+```
+
+For development against real services, `npm.cmd run dev` uses `wrangler.json` and local
+secrets from `.dev.vars`. That mode can access live guild data if given production credentials.
+
+---
+
 A cloud-native community & guild economy platform featuring **Bones currency**, an interactive **Bounty Board**, an **Exchange Shop**, and **Prestige Rank roles**, powered by a central **Web Portal** and a **100% Serverless 2-Way Discord Bot**.
 
 ---

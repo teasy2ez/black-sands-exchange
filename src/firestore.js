@@ -204,6 +204,8 @@ async function getGoogleAccessToken(serviceAccountJson) {
  */
 export class FirestoreClient {
   constructor(env) {
+    // Only the separate local demo entry point supplies this in-memory object.
+    if (env.LOCAL_DEMO?.firestore) return env.LOCAL_DEMO.firestore;
     this.env = env;
     this.projectId = env.FIRESTORE_PROJECT_ID || 'black-sands-exchange-addon';
     this.databaseId = '(default)';
