@@ -648,11 +648,20 @@ export async function mergeCharacterIntoCraftingDirectory(snapshot, state, fires
     }
   }
 
+  const nextSig = computeCharacterCraftingSignature(snapshot, {
+    discordId: ownerDiscordId || '',
+    displayName: ownerDiscordName || ''
+  });
+
   const existingDoc = (await firestore.getCollectionDoc('armory_crafting', 'directory')) || {
     updatedAt: new Date().toISOString(),
     crafters: {},
     recipes: {}
   };
+
+  if (existingDoc.crafters?.[snapshot.slug]?.sig === nextSig) {
+    return existingDoc;
+  }
 
   const crafters = existingDoc.crafters && typeof existingDoc.crafters === 'object' ? { ...existingDoc.crafters } : {};
   const recipes = existingDoc.recipes && typeof existingDoc.recipes === 'object' ? { ...existingDoc.recipes } : {};
@@ -665,6 +674,7 @@ export async function mergeCharacterIntoCraftingDirectory(snapshot, state, fires
     lv: snapshot.level || 0,
     did: ownerDiscordId || '',
     dnm: ownerDiscordName || '',
+    sig: nextSig,
     p: allProfs.map(pr => ({
       n: pr.name,
       sk: pr.skillPoints || 0,
@@ -1397,19 +1407,23 @@ export async function runScheduledArmoryTick(env, firestore, { state = null, fet
   const staleCutoffMs = 6 * 3600 * 1000;
   const missingAvatarRetryMs = 30 * 60 * 1000;
   const now = Date.now();
+  const seenSlugs = new Set();
 
   for (const w of Object.values(activeState.wallets || {})) {
     for (const ch of w.characters || []) {
-      const slug = ch.slug || (ch.surname ? buildCharacterSlug(ch.name, ch.surname) : '');
-      if (!slug) continue;
+      const slug = (ch.slug || (ch.surname ? buildCharacterSlug(ch.name, ch.surname) : '')).toLowerCase();
+      if (!slug || seenSlugs.has(slug)) continue;
       const lastSyncMs = ch.lastArmorySyncAt ? Date.parse(ch.lastArmorySyncAt) : 0;
       const indexed = hasFreshCrafterInStateIndex(activeState, slug);
+      const hasListedProfs = Boolean(String(ch.professions || '').trim());
+      const needsIndex = !indexed && (!lastSyncMs || hasListedProfs);
       const missingHeadshot = !ch.avatarThumbUrl && (!lastSyncMs || (now - lastSyncMs) > missingAvatarRetryMs);
-      if (!indexed || missingHeadshot || !lastSyncMs || (now - lastSyncMs) > staleCutoffMs) {
+      if (needsIndex || missingHeadshot || !lastSyncMs || (now - lastSyncMs) > staleCutoffMs) {
+        seenSlugs.add(slug);
         candidates.push({
           slug,
           lastSyncMs,
-          needsIndex: !indexed,
+          needsIndex,
           missingHeadshot
         });
       }
@@ -1421,7 +1435,10 @@ export async function runScheduledArmoryTick(env, firestore, { state = null, fet
     (Number(b.needsIndex) - Number(a.needsIndex)) ||
     (a.lastSyncMs - b.lastSyncMs)
   );
+
+  let needsFinalStateSave = pruned;
   for (const c of candidates.slice(0, 2)) {
+    const beforeUpdatedAt = activeState.updatedAt;
     try {
       await getCharacterArmory({
         slug: c.slug,
@@ -1432,12 +1449,32 @@ export async function runScheduledArmoryTick(env, firestore, { state = null, fet
         fetchImpl
       });
       report.charactersRefreshed++;
+
+      const stampedIso = new Date().toISOString();
+      let stampedAny = false;
+      for (const w of Object.values(activeState.wallets || {})) {
+        for (const ch of w.characters || []) {
+          const chSlug = (ch.slug || buildCharacterSlug(ch.name, ch.surname || '')).toLowerCase();
+          if (chSlug !== c.slug) continue;
+          const afterMs = ch.lastArmorySyncAt ? Date.parse(ch.lastArmorySyncAt) : 0;
+          if (!afterMs || afterMs <= c.lastSyncMs) {
+            ch.lastArmorySyncAt = stampedIso;
+            stampedAny = true;
+          }
+        }
+      }
+      if (stampedAny) {
+        needsFinalStateSave = true;
+      } else if (activeState.updatedAt !== beforeUpdatedAt) {
+        // getCharacterArmory already persisted activeState (including any prior prune)
+        needsFinalStateSave = false;
+      }
     } catch (err) {
       console.warn(`Scheduled Armory char sync (${c.slug}) warning:`, err.message);
     }
   }
 
-  if (pruned && firestore && report.charactersRefreshed === 0) {
+  if (needsFinalStateSave && firestore) {
     activeState.updatedAt = new Date().toISOString();
     await firestore.saveBseState(activeState).catch(() => {});
   }

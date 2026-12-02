@@ -64,7 +64,9 @@
     refreshBseState: async () => {},
     getDiscordAvatarUrl: () => 'assets/favicon.svg',
     resolveRankTitle: () => 'Initiate',
-    openCharacterModal: () => {}
+    openCharacterModal: () => {},
+    setSettingsDirty: null,
+    isSettingsDirty: null
   };
 
   // Module UI state
@@ -2006,9 +2008,29 @@
     return html;
   }
 
-  function renderOfficerGuildRosterLinker() {
+  let armoryFormDirty = false;
+  const pendingRosterLinkSelections = new Map(); // rosterKey -> selectedDiscordId
+
+  function getRosterRowKey(member) {
+    return String(member?.slug || `${member?.name || ''}-${member?.surname || ''}`).trim().toLowerCase();
+  }
+
+  function setArmoryConfigDirty(isDirty) {
+    armoryFormDirty = Boolean(isDirty);
+    hostCtx.setSettingsDirty?.('armoryConfig', armoryFormDirty);
+    document.querySelectorAll('[data-dirty-section="armoryConfig"]').forEach(el => {
+      el.classList.toggle('is-dirty', armoryFormDirty);
+    });
+  }
+
+  function renderOfficerGuildRosterLinker({ fromBackground = false } = {}) {
     const tbody = document.getElementById('officerArmoryRosterTbody');
     if (!tbody) return;
+
+    // Never tear down open <select> dropdowns during a background refresh
+    if (fromBackground && document.activeElement && tbody.contains(document.activeElement)) {
+      return;
+    }
 
     const bse = hostCtx.getState()?.bseState;
     const wallets = bse?.wallets || {};
@@ -2068,7 +2090,11 @@
       const linkBadge = isLinked
         ? `<span style="color: #86efac; font-weight: 600; font-size: 0.78rem;">&#10003; ${escHtml(m.matchedDiscordName || 'Linked')}</span>`
         : `<span style="color: var(--amber); font-size: 0.76rem;">Unlinked</span>`;
-      const optionsHtml = buildDiscordMemberOptionsHtml(wallets, m.matchedDiscordId || '');
+      const rowKey = getRosterRowKey(m);
+      const selectedId = pendingRosterLinkSelections.has(rowKey)
+        ? pendingRosterLinkSelections.get(rowKey)
+        : (m.matchedDiscordId || '');
+      const optionsHtml = buildDiscordMemberOptionsHtml(wallets, selectedId);
 
       return `
         <tr>
@@ -2084,7 +2110,7 @@
           <td>${linkBadge}</td>
           <td style="text-align: right;">
             <div class="armory-linker-action-cell">
-              <select class="form-control armory-linker-member-select" id="armoryRosterMemberSelect_${idx}">
+              <select class="form-control armory-linker-member-select" id="armoryRosterMemberSelect_${idx}" data-roster-key="${escAttr(rowKey)}">
                 ${optionsHtml}
               </select>
               <button type="button" class="btn-primary btn-xs" data-armory-link-idx="${idx}">${isLinked ? 'Reassign' : 'Link Main'}</button>
@@ -2123,25 +2149,27 @@
     }
   }
 
-  function syncOfficerArmoryForm() {
+  function syncOfficerArmoryForm({ force = false } = {}) {
     const bse = hostCtx.getState()?.bseState;
     if (!bse) return;
 
     const cfg = bse.config?.armory || {};
     const status = bse.armoryStatus || {};
-    const activeEl = document.activeElement;
+    const isDirty = armoryFormDirty || Boolean(hostCtx.isSettingsDirty?.('armoryConfig'));
 
-    const slugIn = document.getElementById('officerArmoryGuildSlug');
-    if (slugIn && activeEl !== slugIn) slugIn.value = cfg.guildSlug || 'black-sands';
+    if (force || !isDirty) {
+      const slugIn = document.getElementById('officerArmoryGuildSlug');
+      if (slugIn) slugIn.value = cfg.guildSlug || 'black-sands';
 
-    const rulesetSel = document.getElementById('officerArmoryRuleset');
-    if (rulesetSel && activeEl !== rulesetSel) rulesetSel.value = String(cfg.guildRulesetId || 1);
+      const rulesetSel = document.getElementById('officerArmoryRuleset');
+      if (rulesetSel) rulesetSel.value = String(cfg.guildRulesetId || 1);
 
-    const enabledChk = document.getElementById('officerArmoryEnabled');
-    if (enabledChk && activeEl !== enabledChk) enabledChk.checked = cfg.enabled !== false;
+      const enabledChk = document.getElementById('officerArmoryEnabled');
+      if (enabledChk) enabledChk.checked = cfg.enabled !== false;
 
-    const autoChk = document.getElementById('officerArmoryAutoSync');
-    if (autoChk && activeEl !== autoChk) autoChk.checked = cfg.autoSyncGuildRoster !== false;
+      const autoChk = document.getElementById('officerArmoryAutoSync');
+      if (autoChk) autoChk.checked = cfg.autoSyncGuildRoster !== false;
+    }
 
     const diag = document.getElementById('officerArmoryDiagnostics');
     if (diag) {
@@ -2160,9 +2188,14 @@
       if (!Array.isArray(officerRosterMembersCache) && !officerRosterLoading) {
         loadOfficerGuildRosterLinker();
       } else {
-        renderOfficerGuildRosterLinker();
+        renderOfficerGuildRosterLinker({ fromBackground: !force });
       }
     }
+  }
+
+  function discardOfficerArmoryForm() {
+    setArmoryConfigDirty(false);
+    syncOfficerArmoryForm({ force: true });
   }
 
   function bindOfficerArmoryControls() {
@@ -2172,6 +2205,17 @@
       resultBox.style.color = ok ? 'var(--gold-100)' : '#fca5a5';
       resultBox.textContent = msg;
     };
+
+    const slugInputEl = document.getElementById('officerArmoryGuildSlug');
+    slugInputEl?.addEventListener('input', () => setArmoryConfigDirty(true));
+    ['officerArmoryRuleset', 'officerArmoryEnabled', 'officerArmoryAutoSync'].forEach(id => {
+      document.getElementById(id)?.addEventListener('change', () => setArmoryConfigDirty(true));
+    });
+
+    document.querySelector('[data-discard-section="armoryConfig"]')?.addEventListener('click', () => {
+      discardOfficerArmoryForm();
+      hostCtx.showToast('Discarded unsaved Armory changes.');
+    });
 
     document.getElementById('btnSaveArmoryConfig')?.addEventListener('click', async () => {
       const btn = document.getElementById('btnSaveArmoryConfig');
@@ -2190,6 +2234,7 @@
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed to save config');
+        setArmoryConfigDirty(false);
         hostCtx.showToast('WoW: Forever Armory config saved.');
         setResult(`Saved config for guild "${data.armory?.guildSlug}" (Ruleset ${data.armory?.guildRulesetId}).`);
         await hostCtx.refreshBseState();
@@ -2303,7 +2348,17 @@
       renderOfficerGuildRosterLinker();
     });
 
-    document.getElementById('officerArmoryRosterTbody')?.addEventListener('click', async (e) => {
+    const rosterTbodyEl = document.getElementById('officerArmoryRosterTbody');
+    rosterTbodyEl?.addEventListener('change', (e) => {
+      const sel = e.target.closest('.armory-linker-member-select');
+      if (!sel) return;
+      const key = sel.getAttribute('data-roster-key');
+      if (key) {
+        pendingRosterLinkSelections.set(key, String(sel.value || '').trim());
+      }
+    });
+
+    rosterTbodyEl?.addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-armory-link-idx]');
       if (!btn) return;
       const idx = parseInt(btn.getAttribute('data-armory-link-idx'), 10);
@@ -2339,6 +2394,7 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || 'Failed to link character');
+        pendingRosterLinkSelections.delete(getRosterRowKey(member));
         const fullLabel = member.displayName || (member.surname ? `${member.name} ${member.surname}` : member.name);
         hostCtx.showToast(`Linked "${fullLabel}" as Main Character!`);
         setResult(`Connected "${fullLabel}" as Main Character for ${data.wallet?.serverNickname || data.wallet?.username || targetId}.`);
@@ -2373,7 +2429,7 @@
 
     onBseStateUpdated() {
       if (Array.isArray(officerRosterMembersCache)) {
-        renderOfficerGuildRosterLinker();
+        renderOfficerGuildRosterLinker({ fromBackground: true });
       }
     },
 
@@ -2381,6 +2437,7 @@
     verifyCharacterInput,
     consumePendingVerifiedCharacter,
     syncOfficerArmoryForm,
+    discardOfficerArmoryForm,
     refreshOfficerRosterLinker: renderOfficerGuildRosterLinker,
     formatWowCoinsHtml
   };

@@ -3,9 +3,14 @@
  */
 
 // Application State
+const SMART_POLL_INTERVAL_MS = 25000;
+const FOCUS_REFRESH_DEBOUNCE_MS = 5000;
+
 const state = {
   user: null,
   bseState: null,
+  lastStateVersion: null,
+  lastPollAtMs: 0,
   activeTab: 'leaderboard',
   lastMemberTab: 'leaderboard',
   officerMode: false,
@@ -14,8 +19,10 @@ const state = {
   selectedItemForBuy: null,
   inspectedMemberId: null,
   userCharacters: [],
-  editorMode: false,
   pollTimer: null,
+  // Per-section dirty flags for Officer settings cards & interactive queues
+  dirtySettings: {},
+  claimBonusOverrides: {},
   // Draft rank and FAQ builders for live officer editing
   draftRanks: [],
   draftFaq: [],
@@ -34,6 +41,25 @@ const state = {
   auditSearchQuery: '',
   onboardingDismissed: false
 };
+
+function setSettingsDirty(section, isDirty = true) {
+  if (!section) return;
+  const flag = Boolean(isDirty);
+  state.dirtySettings[section] = flag;
+  if (section === 'tithing') {
+    state.tithingDraftDirty = flag;
+  }
+  document.querySelectorAll(`[data-dirty-section="${section}"]`).forEach(el => {
+    el.classList.toggle('is-dirty', flag);
+  });
+}
+
+function isSettingsDirty(section) {
+  if (section === 'tithing') {
+    return Boolean(state.dirtySettings.tithing || state.tithingDraftDirty);
+  }
+  return Boolean(state.dirtySettings[section]);
+}
 
 try {
   state.onboardingDismissed = sessionStorage.getItem('bse_onboarding_dismissed') === '1';
@@ -240,20 +266,66 @@ document.addEventListener('DOMContentLoaded', async () => {
     resolveRankTitle,
     resolveClientMemberWeeklyStatus,
     openCharacterModal,
-    addUnverifiedCharacter: () => forceAddDraftCharacterFn?.()
+    addUnverifiedCharacter: () => forceAddDraftCharacterFn?.(),
+    setSettingsDirty,
+    isSettingsDirty
   });
 
   // Concurrently fetch auth session and central BSE state
-  await Promise.allSettled([checkAuthSession(), refreshBseState()]);
+  await Promise.allSettled([checkAuthSession(), refreshBseState({ initial: true })]);
 
   // Ensure leaderboard renders immediately
   renderLeaderboard();
   renderFaqRankCostGrid();
   updateFaqSpendActions();
 
-  // Poll state every 4 seconds for real-time reactivity
-  state.pollTimer = setInterval(refreshBseState, 4000);
+  // Smart adaptive polling: 25s while visible, paused when hidden, instant on tab focus
+  startSmartStatePolling();
 });
+
+function startSmartStatePolling() {
+  const stopPollingTimer = () => {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  };
+
+  const ensurePollingTimer = () => {
+    if (document.visibilityState === 'hidden') {
+      stopPollingTimer();
+      return;
+    }
+    if (!state.pollTimer) {
+      state.pollTimer = setInterval(() => {
+        if (document.visibilityState === 'hidden') {
+          stopPollingTimer();
+          return;
+        }
+        refreshBseState({ background: true });
+      }, SMART_POLL_INTERVAL_MS);
+    }
+  };
+
+  const onTabBecameActive = () => {
+    if (document.visibilityState === 'hidden') return;
+    ensurePollingTimer();
+    if (Date.now() - state.lastPollAtMs >= FOCUS_REFRESH_DEBOUNCE_MS) {
+      refreshBseState({ background: true });
+    }
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      stopPollingTimer();
+    } else {
+      onTabBecameActive();
+    }
+  });
+
+  window.addEventListener('focus', onTabBecameActive);
+  ensurePollingTimer();
+}
 
 /**
  * Check Discord OAuth Session
@@ -513,9 +585,7 @@ function renderBseDependentViews() {
     renderOfficerBountiesList();
     renderOfficerShopList();
     renderAuditTrail();
-    if (!state.editorMode) {
-      populateOfficerSettingsForms();
-    }
+    populateOfficerSettingsForms();
   }
 }
 
@@ -523,15 +593,46 @@ let bseFetchSeq = 0;
 
 /**
  * Fetch and Render Central BSE State
+ * - Background polls send ?since=<version> + If-None-Match and skip all JSON/DOM work on 304
+ * - Explicit post-action calls (default) send ?fresh=1 to bypass Edge cache immediately
  */
-async function refreshBseState() {
+async function refreshBseState(options = {}) {
+  const isBackground = Boolean(options?.background);
+  const isInitial = Boolean(options?.initial);
   const mySeq = ++bseFetchSeq;
+  state.lastPollAtMs = Date.now();
+
   try {
-    const res = await fetch('/api/exchange/state');
+    const params = new URLSearchParams();
+    const headers = {};
+    if (isBackground && state.lastStateVersion) {
+      params.set('since', state.lastStateVersion);
+      headers['If-None-Match'] = `"${state.lastStateVersion}"`;
+    } else if (!isBackground && !isInitial) {
+      params.set('fresh', '1');
+    }
+
+    const qs = params.toString();
+    const res = await fetch(`/api/exchange/state${qs ? `?${qs}` : ''}`, { headers });
+    if (res.status === 304) {
+      return;
+    }
     if (!res.ok) return;
+
+    const nextVersion = (res.headers.get('X-BSE-Version') || res.headers.get('ETag') || '')
+      .replace(/^W\//, '')
+      .replace(/^"|"$/g, '')
+      .trim();
+
+    if (isBackground && nextVersion && nextVersion === state.lastStateVersion) {
+      return;
+    }
+
     const bse = await res.json();
     if (mySeq !== bseFetchSeq) return;
+
     state.bseState = bse;
+    state.lastStateVersion = nextVersion || bse.updatedAt || null;
 
     // Apply modular customizations
     applySiteCustomization(bse);
@@ -2793,8 +2894,21 @@ function renderOfficerQueues() {
   if (!state.bseState) return;
   const currName = state.bseState?.branding?.currencyName || 'Bones';
 
+  // Snapshot any in-progress bonus objective checkbox toggles before re-rendering
+  if (pendingClaimsList) {
+    pendingClaimsList.querySelectorAll('input[type="checkbox"][id^="officer_claim_bonus_"]').forEach(chk => {
+      state.claimBonusOverrides[chk.id] = chk.checked;
+    });
+  }
+
   // 1. Pending Claims
   const claims = Object.values(state.bseState.claims || {}).filter(c => c.status === 'pending');
+  const pendingClaimPrefixes = new Set(claims.map(c => `officer_claim_bonus_${c.id}_`));
+  for (const key of Object.keys(state.claimBonusOverrides)) {
+    const stillPending = Array.from(pendingClaimPrefixes).some(prefix => key.startsWith(prefix));
+    if (!stillPending) delete state.claimBonusOverrides[key];
+  }
+
   subtabClaimCount.textContent = claims.length;
 
   if (!claims.length) {
@@ -2814,10 +2928,13 @@ function renderOfficerQueues() {
           <div style="margin: 0.5rem 0; padding: 0.6rem; background: rgba(0,0,0,0.3); border-radius: var(--radius-sm); border: 1px solid var(--border-gold);">
             <div style="font-size: 0.75rem; color: var(--gold-300); font-weight: 700; margin-bottom: 0.35rem; text-transform: uppercase;">Verify Optional Bonus Objectives:</div>
             ${bounty.bonuses.map(bn => {
-              const wasClaimed = (c.achievedBonusIds || []).includes(bn.id);
+              const chkId = `officer_claim_bonus_${c.id}_${bn.id}`;
+              const wasClaimed = Object.prototype.hasOwnProperty.call(state.claimBonusOverrides, chkId)
+                ? state.claimBonusOverrides[chkId]
+                : (c.achievedBonusIds || []).includes(bn.id);
               return `
                 <label style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; color: var(--text-main); margin-bottom: 0.25rem; cursor: pointer;">
-                  <input type="checkbox" id="officer_claim_bonus_${c.id}_${bn.id}" ${wasClaimed ? 'checked' : ''}>
+                  <input type="checkbox" id="${chkId}" ${wasClaimed ? 'checked' : ''}>
                   <span>⭐ ${escapeHtml(bn.description)} (+${bn.bonusBones} Bones)</span>
                 </label>
               `;
@@ -3001,12 +3118,10 @@ function updateOfficerBadge() {
 /**
  * Populate Officer Settings Forms from State
  */
-function populateOfficerSettingsForms() {
+function populateAnnouncementAndModulesSection() {
   const branding = state.bseState?.branding || {};
   const modules = state.bseState?.siteModules || {};
-  const ranks = state.bseState?.ranks || [];
 
-  // Data Editor: Announcement inputs
   if (dataEditorAnnounceEnabled) {
     dataEditorAnnounceEnabled.checked = branding.announcement?.enabled !== false;
   }
@@ -3017,7 +3132,6 @@ function populateOfficerSettingsForms() {
     dataEditorAnnounceType.value = branding.announcement?.type || 'gold';
   }
 
-  // Modules toggles
   const modLead = document.getElementById('modToggleLeaderboard');
   if (modLead) modLead.checked = modules.leaderboard?.enabled !== false;
   const modBounties = document.getElementById('modToggleBounties');
@@ -3026,19 +3140,26 @@ function populateOfficerSettingsForms() {
   if (modShop) modShop.checked = false;
   const modFaq = document.getElementById('modToggleFaq');
   if (modFaq) modFaq.checked = modules.faq?.enabled !== false;
+}
 
-  // Render Ranks Builder
-  state.draftRanks = [...ranks];
+function populateRanksSection() {
+  const ranks = state.bseState?.ranks || [];
+  state.draftRanks = ranks.map(r => ({ ...r }));
   renderRanksBuilder();
+}
 
-  // Render Additional Q&A Builder (exclude untouched legacy defaults)
-  state.draftFaq = (modules.faq?.items || []).filter(item => {
-    const q = String(item?.q || '').trim();
-    return q.length > 0 && !LEGACY_DEFAULT_FAQ_QUESTIONS.has(q);
-  });
+function populateFaqSection() {
+  const modules = state.bseState?.siteModules || {};
+  state.draftFaq = (modules.faq?.items || [])
+    .filter(item => {
+      const q = String(item?.q || '').trim();
+      return q.length > 0 && !LEGACY_DEFAULT_FAQ_QUESTIONS.has(q);
+    })
+    .map(item => ({ ...item }));
   renderFaqBuilder();
+}
 
-  // Leaderboard Defaults Editor
+function populateLeaderboardDefaultsSection() {
   const lbDefaults = state.bseState?.config?.leaderboardDefaults || {};
   const editAward = document.getElementById('editorDefaultAwardBones');
   if (editAward) editAward.value = lbDefaults.defaultAwardBones || 25;
@@ -3048,8 +3169,9 @@ function populateOfficerSettingsForms() {
   if (editAwardRsn) editAwardRsn.value = lbDefaults.defaultAwardReason || 'Guild event contribution';
   const editDeductRsn = document.getElementById('editorDefaultDeductReason');
   if (editDeductRsn) editDeductRsn.value = lbDefaults.defaultDeductReason || 'Ledger correction';
+}
 
-  // Weekly Bone Cap Settings Editor
+function populateWeeklyCapSection() {
   const weeklyCapCfg = state.bseState?.config?.weeklyCap || {};
   const editCapEnabled = document.getElementById('editorWeeklyCapEnabled');
   if (editCapEnabled) editCapEnabled.checked = weeklyCapCfg.enabled !== false;
@@ -3057,6 +3179,71 @@ function populateOfficerSettingsForms() {
   if (editCapAmount) editCapAmount.value = parseInt(weeklyCapCfg.cap, 10) || 50;
   const editResetDay = document.getElementById('editorWeeklyResetDay');
   if (editResetDay) editResetDay.value = String(Number.isInteger(parseInt(weeklyCapCfg.resetDay, 10)) ? parseInt(weeklyCapCfg.resetDay, 10) : 2);
+}
+
+function discardSettingsSection(section) {
+  if (!section) return;
+  if (section === 'armoryConfig') {
+    window.BSEArmory?.discardOfficerArmoryForm?.();
+    return;
+  }
+  setSettingsDirty(section, false);
+  switch (section) {
+    case 'announcementModules':
+      populateAnnouncementAndModulesSection();
+      showToast('Discarded unsaved Announcement & Module changes.');
+      break;
+    case 'weeklyCap':
+      populateWeeklyCapSection();
+      showToast('Discarded unsaved Weekly Cap changes.');
+      break;
+    case 'leaderboardDefaults':
+      populateLeaderboardDefaultsSection();
+      showToast('Discarded unsaved Ledger Default changes.');
+      break;
+    case 'ranks':
+      populateRanksSection();
+      showToast('Discarded unsaved Prestige Tier changes.');
+      break;
+    case 'faq':
+      populateFaqSection();
+      showToast('Discarded unsaved Q&A changes.');
+      break;
+    case 'tithing': {
+      const tithingCfg = resolveClientTithingConfig();
+      syncTithingEditorDisplays(tithingCfg.goldAmount, tithingCfg.bonesAmount);
+      showToast('Discarded unsaved Tithing Ratio changes.');
+      break;
+    }
+    case 'discordChannels':
+      renderDiscordChannelControls(false, { forceReset: true });
+      showToast('Discarded unsaved Discord Channel changes.');
+      break;
+    default:
+      break;
+  }
+}
+
+function populateOfficerSettingsForms() {
+  const branding = state.bseState?.branding || {};
+  const weeklyCapCfg = state.bseState?.config?.weeklyCap || {};
+
+  if (!isSettingsDirty('announcementModules')) {
+    populateAnnouncementAndModulesSection();
+  }
+  if (!isSettingsDirty('ranks')) {
+    populateRanksSection();
+  }
+  if (!isSettingsDirty('faq')) {
+    populateFaqSection();
+  }
+  if (!isSettingsDirty('leaderboardDefaults')) {
+    populateLeaderboardDefaultsSection();
+  }
+  if (!isSettingsDirty('weeklyCap')) {
+    populateWeeklyCapSection();
+  }
+
   const economyBadge = document.getElementById('accordionEconomyBadge');
   if (economyBadge) {
     const capVal = parseInt(weeklyCapCfg.cap, 10) || 50;
@@ -3108,7 +3295,7 @@ function populateOfficerSettingsForms() {
       || activeEl.classList.contains('tithing-input-k')
     )
   );
-  if (!state.tithingDraftDirty && !isEditingTithingInput) {
+  if (!isSettingsDirty('tithing') && !isEditingTithingInput) {
     syncTithingEditorDisplays(tithingCfg.goldAmount, tithingCfg.bonesAmount);
   }
 
@@ -3125,22 +3312,25 @@ function renderRanksBuilder() {
   }
   ranksBuilderContainer.innerHTML = state.draftRanks.map((r, idx) => `
     <div class="officer-review-card" style="display: grid; grid-template-columns: 60px 1fr 100px 140px auto; gap: 0.5rem; align-items: center;">
-      <input type="text" class="form-control" value="${r.icon || ''}" placeholder="Icon" onchange="updateDraftRank(${idx}, 'icon', this.value)" style="text-align: center; font-size: 0.85rem;">
-      <input type="text" class="form-control" value="${r.title}" placeholder="Rank Title" onchange="updateDraftRank(${idx}, 'title', this.value)">
-      <input type="number" class="form-control" value="${r.costBones}" placeholder="Cost" min="0" onchange="updateDraftRank(${idx}, 'costBones', this.value)">
-      <input type="text" class="form-control" value="${r.roleId || ''}" placeholder="Discord Role ID" onchange="updateDraftRank(${idx}, 'roleId', this.value)">
-      <button class="btn-danger" onclick="removeDraftRank(${idx})" style="padding: 0.35rem 0.6rem;">✕</button>
+      <input type="text" class="form-control" value="${escapeAttr(r.icon || '')}" placeholder="Icon" oninput="updateDraftRank(${idx}, 'icon', this.value)" style="text-align: center; font-size: 0.85rem;">
+      <input type="text" class="form-control" value="${escapeAttr(r.title || '')}" placeholder="Rank Title" oninput="updateDraftRank(${idx}, 'title', this.value)">
+      <input type="number" class="form-control" value="${r.costBones ?? 0}" placeholder="Cost" min="0" oninput="updateDraftRank(${idx}, 'costBones', this.value)">
+      <input type="text" class="form-control" value="${escapeAttr(r.roleId || '')}" placeholder="Discord Role ID" oninput="updateDraftRank(${idx}, 'roleId', this.value)">
+      <button type="button" class="btn-danger" onclick="removeDraftRank(${idx})" style="padding: 0.35rem 0.6rem;">✕</button>
     </div>
   `).join('');
 }
 
 window.updateDraftRank = function(idx, field, val) {
+  if (!state.draftRanks[idx]) return;
   if (field === 'costBones') val = parseInt(val, 10) || 0;
   state.draftRanks[idx][field] = val;
+  setSettingsDirty('ranks', true);
 };
 
 window.removeDraftRank = function(idx) {
   state.draftRanks.splice(idx, 1);
+  setSettingsDirty('ranks', true);
   renderRanksBuilder();
 };
 
@@ -3153,6 +3343,7 @@ document.getElementById('btnAddRankTier').addEventListener('click', () => {
     icon: '',
     roleId: ''
   });
+  setSettingsDirty('ranks', true);
   renderRanksBuilder();
 });
 
@@ -3173,31 +3364,35 @@ function renderFaqBuilder() {
     <div class="officer-review-card">
       <div style="display: flex; justify-content: space-between; margin-bottom: 0.4rem;">
         <strong style="color: var(--gold-100);">Item #${idx + 1}</strong>
-        <button class="btn-danger" onclick="removeDraftFaq(${idx})" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;">✕ Remove</button>
+        <button type="button" class="btn-danger" onclick="removeDraftFaq(${idx})" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;">✕ Remove</button>
       </div>
       <div class="form-group">
         <label>Question</label>
-        <input type="text" class="form-control" value="${escapeHtml(item.q || '')}" onchange="updateDraftFaq(${idx}, 'q', this.value)">
+        <input type="text" class="form-control" value="${escapeAttr(item.q || '')}" oninput="updateDraftFaq(${idx}, 'q', this.value)">
       </div>
       <div class="form-group">
         <label>Answer / Description</label>
-        <textarea class="form-control" rows="2" onchange="updateDraftFaq(${idx}, 'a', this.value)">${escapeHtml(item.a || '')}</textarea>
+        <textarea class="form-control" rows="2" oninput="updateDraftFaq(${idx}, 'a', this.value)">${escapeHtml(item.a || '')}</textarea>
       </div>
     </div>
   `).join('');
 }
 
 window.updateDraftFaq = function(idx, field, val) {
+  if (!state.draftFaq[idx]) return;
   state.draftFaq[idx][field] = val;
+  setSettingsDirty('faq', true);
 };
 
 window.removeDraftFaq = function(idx) {
   state.draftFaq.splice(idx, 1);
+  setSettingsDirty('faq', true);
   renderFaqBuilder();
 };
 
 document.getElementById('btnAddFaqItem').addEventListener('click', () => {
   state.draftFaq.push({ q: 'New Question', a: 'Answer description...' });
+  setSettingsDirty('faq', true);
   renderFaqBuilder();
 });
 
@@ -3205,6 +3400,42 @@ document.getElementById('btnAddFaqItem').addEventListener('click', () => {
  * Setup Master Data & JSON Power Editor
  */
 function setupDataEditor() {
+  // Wire dirty-tracking listeners for Announcement & Modules
+  dataEditorAnnounceText?.addEventListener('input', () => setSettingsDirty('announcementModules', true));
+  [
+    dataEditorAnnounceEnabled,
+    dataEditorAnnounceType,
+    document.getElementById('modToggleLeaderboard'),
+    document.getElementById('modToggleBounties'),
+    document.getElementById('modToggleFaq')
+  ].forEach(el => {
+    el?.addEventListener('change', () => setSettingsDirty('announcementModules', true));
+  });
+
+  // Wire dirty-tracking listeners for Weekly Cap
+  document.getElementById('editorWeeklyCapAmount')?.addEventListener('input', () => setSettingsDirty('weeklyCap', true));
+  document.getElementById('editorWeeklyCapEnabled')?.addEventListener('change', () => setSettingsDirty('weeklyCap', true));
+  document.getElementById('editorWeeklyResetDay')?.addEventListener('change', () => setSettingsDirty('weeklyCap', true));
+
+  // Wire dirty-tracking listeners for Leaderboard Defaults
+  [
+    'editorDefaultAwardBones',
+    'editorDefaultDeductBones',
+    'editorDefaultAwardReason',
+    'editorDefaultDeductReason'
+  ].forEach(id => {
+    document.getElementById(id)?.addEventListener('input', () => setSettingsDirty('leaderboardDefaults', true));
+  });
+
+  // Unified Discard button handler for Officer settings cards (except armoryConfig which binds its own handler)
+  document.addEventListener('click', (e) => {
+    const discardBtn = e.target.closest('[data-discard-section]');
+    if (!discardBtn) return;
+    const section = discardBtn.getAttribute('data-discard-section');
+    if (!section || section === 'armoryConfig') return;
+    discardSettingsSection(section);
+  });
+
   // 1. Save Announcement & Modules
   const btnSaveAnnounce = document.getElementById('btnSaveAnnouncementAndModules');
   if (btnSaveAnnounce) {
@@ -3215,6 +3446,7 @@ function setupDataEditor() {
         type: dataEditorAnnounceType ? dataEditorAnnounceType.value : 'gold'
       };
 
+      const prevFaqItems = state.bseState?.siteModules?.faq?.items || state.draftFaq || [];
       const siteModules = {
         leaderboard: {
           enabled: document.getElementById('modToggleLeaderboard')?.checked !== false,
@@ -3235,7 +3467,7 @@ function setupDataEditor() {
           enabled: document.getElementById('modToggleFaq')?.checked !== false,
           title: 'How to Spend',
           order: 4,
-          items: state.draftFaq || []
+          items: prevFaqItems
         }
       };
 
@@ -3250,6 +3482,7 @@ function setupDataEditor() {
         });
         const data = await res.json();
         if (res.ok) {
+          setSettingsDirty('announcementModules', false);
           showToast('Announcement and modules updated.');
           await refreshBseState();
         } else {
@@ -3275,6 +3508,7 @@ function setupDataEditor() {
         });
         const data = await res.json();
         if (res.ok) {
+          setSettingsDirty('ranks', false);
           showToast('Prestige ranks updated.');
           await refreshBseState();
         } else {
@@ -3314,6 +3548,7 @@ function setupDataEditor() {
         });
         const data = await res.json();
         if (res.ok) {
+          setSettingsDirty('faq', false);
           showToast('How to Spend Q&A updated.');
           await refreshBseState();
         } else {
@@ -3355,6 +3590,7 @@ function setupDataEditor() {
         });
         const data = await res.json();
         if (res.ok && data.success) {
+          setSettingsDirty('weeklyCap', false);
           const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
           showToast(data.weeklyCap.enabled
             ? `Weekly cap saved: ${data.weeklyCap.cap} Bones/week (resets ${dayNames[data.weeklyCap.resetDay]}).`
@@ -3418,7 +3654,7 @@ function syncTithingEditorDisplays(goldAmount, bonesAmount, options = {}) {
 function setupTithingSettingsControls() {
   document.querySelectorAll('.tithing-input-gold, .tithing-input-bones').forEach(input => {
     input.addEventListener('input', () => {
-      state.tithingDraftDirty = true;
+      setSettingsDirty('tithing', true);
       const card = input.closest('.officer-box');
       const g = Number(card?.querySelector('.tithing-input-gold')?.value);
       const b = Number(card?.querySelector('.tithing-input-bones')?.value);
@@ -3428,7 +3664,7 @@ function setupTithingSettingsControls() {
 
   document.querySelectorAll('.tithing-input-k').forEach(input => {
     input.addEventListener('input', () => {
-      state.tithingDraftDirty = true;
+      setSettingsDirty('tithing', true);
       const kVal = Number(input.value);
       if (Number.isFinite(kVal) && kVal > 0) {
         const pair = deriveClientTithingPairFromConstant(kVal);
@@ -3446,7 +3682,7 @@ function setupTithingSettingsControls() {
     chip.addEventListener('click', () => {
       const g = Number(chip.getAttribute('data-gold'));
       const b = Number(chip.getAttribute('data-bones'));
-      state.tithingDraftDirty = true;
+      setSettingsDirty('tithing', true);
       syncTithingEditorDisplays(g, b);
     });
   });
@@ -3486,7 +3722,7 @@ function setupTithingSettingsControls() {
         });
         const data = await res.json();
         if (res.ok && data.success) {
-          state.tithingDraftDirty = false;
+          setSettingsDirty('tithing', false);
           showToast(`Guild Tithing rate updated: ${data.rateText}`);
           await refreshBseState();
         } else {
@@ -6577,6 +6813,7 @@ window.saveLeaderboardBonesSettings = async function(awardBones, deductBones, aw
     });
     const data = await res.json();
     if (res.ok) {
+      setSettingsDirty('leaderboardDefaults', false);
       showToast(`Default Bones updated: +${award} / -${deduct}`);
       document.getElementById('modalLeaderboardBonesSettings')?.classList.remove('active');
       await refreshBseState();
@@ -6741,13 +6978,16 @@ async function fetchGuildChannels(force = false) {
 
 function populateChannelSelect(selectEl, channels, selectedValue, defaultLabel = 'Default') {
   if (!selectEl) return;
-  const currentVal = selectedValue || selectEl.value;
+  const currentVal = selectedValue !== undefined ? (selectedValue || '') : selectEl.value;
   selectEl.innerHTML = '';
 
   if (defaultLabel) {
     const defaultOpt = document.createElement('option');
     defaultOpt.value = '';
     defaultOpt.textContent = defaultLabel;
+    if (!currentVal) {
+      defaultOpt.selected = true;
+    }
     selectEl.appendChild(defaultOpt);
   }
 
@@ -6762,7 +7002,8 @@ function populateChannelSelect(selectEl, channels, selectedValue, defaultLabel =
   });
 }
 
-async function renderDiscordChannelControls(forceFetch = false) {
+async function renderDiscordChannelControls(forceFetch = false, options = {}) {
+  const { forceReset = false } = options;
   const channels = await fetchGuildChannels(forceFetch);
   const cfg = state.bseState?.config || {};
   const currentChannels = cfg.channels || {};
@@ -6774,13 +7015,19 @@ async function renderDiscordChannelControls(forceFetch = false) {
   const selAnnounce = document.getElementById('channelSelectAnnouncements');
   const selBountyFormAnnounce = document.getElementById('bountyAnnounceChannel');
 
-  populateChannelSelect(selLb, channels, currentChannels.leaderboardChannelId || '1569275856415625257', null);
-  populateChannelSelect(selBounties, channels, currentChannels.bountiesChannelId || currentChannels.leaderboardChannelId || '1569275856415625257', 'Same as Ledger Channel');
-  populateChannelSelect(selShop, channels, currentChannels.shopChannelId || currentChannels.leaderboardChannelId || '1569275856415625257', 'Same as Ledger Channel');
-  populateChannelSelect(selAnnounce, channels, currentChannels.announcementsChannelId, 'None / Unassigned');
+  const keepUnsaved = isSettingsDirty('discordChannels') && !forceReset;
+  const savedLb = currentChannels.leaderboardChannelId || '1569275856415625257';
+  const savedBounties = currentChannels.bountiesChannelId || savedLb;
+  const savedShop = currentChannels.shopChannelId || savedLb;
+  const savedAnnounce = currentChannels.announcementsChannelId || '';
+
+  populateChannelSelect(selLb, channels, keepUnsaved && selLb?.value ? selLb.value : savedLb, null);
+  populateChannelSelect(selBounties, channels, keepUnsaved ? selBounties?.value : savedBounties, 'Same as Ledger Channel');
+  populateChannelSelect(selShop, channels, keepUnsaved ? selShop?.value : savedShop, 'Same as Ledger Channel');
+  populateChannelSelect(selAnnounce, channels, keepUnsaved ? selAnnounce?.value : savedAnnounce, 'None / Unassigned');
 
   if (selBountyFormAnnounce) {
-    populateChannelSelect(selBountyFormAnnounce, channels, currentChannels.announcementsChannelId, 'Default Announcements Channel');
+    populateChannelSelect(selBountyFormAnnounce, channels, currentChannels.announcementsChannelId || '', 'Default Announcements Channel');
   }
 
   // Render Diagnostics & Status
@@ -6817,6 +7064,15 @@ async function renderDiscordChannelControls(forceFetch = false) {
 }
 
 function setupDiscordChannelsManager() {
+  [
+    'channelSelectLeaderboard',
+    'channelSelectBounties',
+    'channelSelectShop',
+    'channelSelectAnnouncements'
+  ].forEach(id => {
+    document.getElementById(id)?.addEventListener('change', () => setSettingsDirty('discordChannels', true));
+  });
+
   const btnRefresh = document.getElementById('btnRefreshDiscordChannelsList');
   if (btnRefresh) {
     btnRefresh.addEventListener('click', async () => {
@@ -6853,10 +7109,11 @@ function setupDiscordChannelsManager() {
         });
 
         if (res.ok) {
-          const data = await res.json();
+          await res.json();
+          setSettingsDirty('discordChannels', false);
           showToast('Channel routing saved & embeds updated in designated channels!');
           await refreshBseState();
-          await renderDiscordChannelControls();
+          await renderDiscordChannelControls(false, { forceReset: true });
         } else {
           const err = await res.json();
           showToast(`Failed: ${err.error || 'Server error'}`);

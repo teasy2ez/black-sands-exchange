@@ -859,7 +859,13 @@
               <div class="tithing-preview-banner tithing-preview-target" id="tithingRatePreviewBanner">
                 Members see: <strong>1 Gold = 1 Bone</strong> &bull; Constant <code>k = 1</code>
               </div>
-              <button type="button" class="btn-primary tithing-save-btn" id="btnSaveTithingSettings" style="min-width: 190px;">Save Tithing Ratio</button>
+              <div class="settings-save-row">
+                <span class="settings-dirty-bar" data-dirty-section="tithing">
+                  <span class="settings-dirty-pill">Unsaved changes</span>
+                  <button type="button" class="btn-secondary btn-xs" data-discard-section="tithing">Discard</button>
+                </span>
+                <button type="button" class="btn-primary tithing-save-btn" id="btnSaveTithingSettings" style="min-width: 190px;">Save Tithing Ratio</button>
+              </div>
             </div>
           </div>
 
@@ -986,6 +992,10 @@
                         <input type="checkbox" id="modToggleFaq" checked style="width: auto;"> How to Spend Tab
                       </label>
                     </div>
+                    <div class="settings-dirty-bar" data-dirty-section="announcementModules" style="margin-bottom: 0.6rem;">
+                      <span class="settings-dirty-pill">Unsaved changes</span>
+                      <button type="button" class="btn-secondary btn-xs" data-discard-section="announcementModules">Discard</button>
+                    </div>
                     <button type="button" class="btn-primary" id="btnSaveAnnouncementAndModules" style="width: 100%;">Save Announcement &amp; Modules</button>
                   </div>
                 </div>
@@ -1038,7 +1048,13 @@
                       </select>
                     </div>
                   </div>
-                  <button type="button" class="btn-primary btn-sm" id="btnSaveWeeklyCapSettings">Save Weekly Cap Settings</button>
+                  <div class="settings-save-row">
+                    <button type="button" class="btn-primary btn-sm" id="btnSaveWeeklyCapSettings">Save Weekly Cap Settings</button>
+                    <span class="settings-dirty-bar" data-dirty-section="weeklyCap">
+                      <span class="settings-dirty-pill">Unsaved changes</span>
+                      <button type="button" class="btn-secondary btn-xs" data-discard-section="weeklyCap">Discard</button>
+                    </span>
+                  </div>
                 </div>
 
                 <div class="accordion-subblock">
@@ -1062,7 +1078,13 @@
                       <input type="text" class="form-control" id="editorDefaultDeductReason" placeholder="e.g. Ledger correction">
                     </div>
                   </div>
-                  <button type="button" class="btn-primary btn-sm" id="btnSaveLeaderboardBonesSettingsEditor">Save Default Settings</button>
+                  <div class="settings-save-row">
+                    <button type="button" class="btn-primary btn-sm" id="btnSaveLeaderboardBonesSettingsEditor">Save Default Settings</button>
+                    <span class="settings-dirty-bar" data-dirty-section="leaderboardDefaults">
+                      <span class="settings-dirty-pill">Unsaved changes</span>
+                      <button type="button" class="btn-secondary btn-xs" data-discard-section="leaderboardDefaults">Discard</button>
+                    </span>
+                  </div>
                 </div>
               </div>
             </details>
@@ -1082,7 +1104,13 @@
                   <button type="button" class="btn-secondary btn-sm" id="btnAddRankTier">+ Add Tier</button>
                 </div>
                 <div id="ranksBuilderContainer" class="officer-cards-list" style="max-height: 320px; overflow-y: auto; margin-bottom: 0.85rem;"></div>
-                <button type="button" class="btn-primary btn-sm" id="btnSaveRanksHierarchy">Save Prestige Tiers</button>
+                <div class="settings-save-row">
+                  <button type="button" class="btn-primary btn-sm" id="btnSaveRanksHierarchy">Save Prestige Tiers</button>
+                  <span class="settings-dirty-bar" data-dirty-section="ranks">
+                    <span class="settings-dirty-pill">Unsaved changes</span>
+                    <button type="button" class="btn-secondary btn-xs" data-discard-section="ranks">Discard</button>
+                  </span>
+                </div>
               </div>
             </details>
 
@@ -1101,7 +1129,13 @@
                   <button type="button" class="btn-secondary btn-sm" id="btnAddFaqItem">+ Add Question</button>
                 </div>
                 <div id="faqBuilderContainer" class="officer-cards-list" style="margin-bottom: 0.85rem;"></div>
-                <button type="button" class="btn-primary btn-sm" id="btnSaveFaqItems">Save Additional Q&amp;A</button>
+                <div class="settings-save-row">
+                  <button type="button" class="btn-primary btn-sm" id="btnSaveFaqItems">Save Additional Q&amp;A</button>
+                  <span class="settings-dirty-bar" data-dirty-section="faq">
+                    <span class="settings-dirty-pill">Unsaved changes</span>
+                    <button type="button" class="btn-secondary btn-xs" data-discard-section="faq">Discard</button>
+                  </span>
+                </div>
               </div>
             </details>
           </div>
@@ -1183,7 +1217,11 @@
                 <small style="color: var(--text-muted); font-size: 0.75rem;">Channel notified when bounties are broadcasted with Discord Events</small>
               </div>
 
-              <button type="button" class="btn-primary" id="btnSaveDiscordChannels" style="width: 100%; margin-top: 0.5rem;">Save &amp; Relocate Pinned Embeds</button>
+              <div class="settings-dirty-bar" data-dirty-section="discordChannels" style="margin-top: 0.35rem; margin-bottom: 0.5rem;">
+                <span class="settings-dirty-pill">Unsaved changes</span>
+                <button type="button" class="btn-secondary btn-xs" data-discard-section="discordChannels">Discard</button>
+              </div>
+              <button type="button" class="btn-primary" id="btnSaveDiscordChannels" style="width: 100%; margin-top: 0.25rem;">Save &amp; Relocate Pinned Embeds</button>
             </div>
 
             <div class="officer-box">
@@ -1233,8 +1271,12 @@
                   <input type="checkbox" id="officerArmoryEnabled" checked style="width: auto;"> Enable Character Armory Sync
                 </label>
                 <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer; font-size: 0.84rem; color: var(--gold-100);">
-                  <input type="checkbox" id="officerArmoryAutoSync" checked style="width: auto;"> Auto-Sync Roster &amp; Stale Characters (5m Cron)
+                  <input type="checkbox" id="officerArmoryAutoSync" checked style="width: auto;"> Auto-Sync Roster &amp; Stale Characters (15m Cron)
                 </label>
+              </div>
+              <div class="settings-dirty-bar" data-dirty-section="armoryConfig" style="margin-bottom: 0.6rem;">
+                <span class="settings-dirty-pill">Unsaved changes</span>
+                <button type="button" class="btn-secondary btn-xs" data-discard-section="armoryConfig">Discard</button>
               </div>
               <button type="button" class="btn-primary" id="btnSaveArmoryConfig" style="width: 100%;">Save Armory Configuration</button>
             </div>
