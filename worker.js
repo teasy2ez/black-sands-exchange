@@ -3305,6 +3305,8 @@ async function verifySessionToken(token, secret) {
 }
 
 async function getSessionFromRequest(request, env) {
+  // Injected by demo/worker.js, never by a request header or a production flag.
+  if (env.LOCAL_DEMO) return env.LOCAL_DEMO.user;
   const cookieHeader = request.headers.get('Cookie') || '';
   const match = cookieHeader.match(/bse_session=([^;]+)/);
   if (!match) return null;
