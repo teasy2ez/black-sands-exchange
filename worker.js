@@ -409,7 +409,9 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
 
   // GET State (with isolate + Edge pre-serialized caching and 304 Not Modified fast-path)
   if (path === 'state' && request.method === 'GET') {
+    const isLocalDemo = Boolean(env?.LOCAL_DEMO);
     const forceFresh = url.searchParams.get('fresh') === '1' || url.searchParams.get('fresh') === 'true';
+    const bypassHttpCache = forceFresh || isLocalDemo;
     const sinceParam = (url.searchParams.get('since') || '').trim();
     const rawIfNoneMatch = (request.headers.get('If-None-Match') || '').trim();
     const cleanIfNoneMatch = rawIfNoneMatch.replace(/^W\//, '').replace(/^"|"$/g, '').trim();
@@ -420,7 +422,7 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
     const currentGen = getBseStateGeneration();
     const now = Date.now();
 
-    let entry = !forceFresh ? serializedStateHttpCache.get(cacheKey) : null;
+    let entry = !bypassHttpCache ? serializedStateHttpCache.get(cacheKey) : null;
     const isMemoryHitValid = Boolean(
       entry &&
       entry.fetchRef === currentFetch &&
@@ -431,7 +433,7 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
     if (!isMemoryHitValid) {
       entry = null;
       const edgeReq = new Request(`https://bse-state-http-cache.internal/${firestore.projectId}`);
-      if (!forceFresh && typeof caches !== 'undefined' && caches?.default) {
+      if (!bypassHttpCache && typeof caches !== 'undefined' && caches?.default) {
         try {
           const edgeHit = await caches.default.match(edgeReq);
           if (edgeHit) {
@@ -516,20 +518,22 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
           generation: getBseStateGeneration(),
           fetchRef: currentFetch
         };
-        serializedStateHttpCache.set(cacheKey, entry);
 
-        if (typeof caches !== 'undefined' && caches?.default) {
-          try {
-            const edgeRes = new Response(json, {
-              headers: {
-                'Content-Type': 'application/json',
-                'Cache-Control': `public, max-age=${Math.floor(STATE_HTTP_CACHE_TTL_MS / 1000)}`,
-                'X-BSE-Version': version
-              }
-            });
-            await caches.default.put(edgeReq, edgeRes);
-          } catch {
-            // Non-fatal
+        if (!isLocalDemo) {
+          serializedStateHttpCache.set(cacheKey, entry);
+          if (typeof caches !== 'undefined' && caches?.default) {
+            try {
+              const edgeRes = new Response(json, {
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Cache-Control': `public, max-age=${Math.floor(STATE_HTTP_CACHE_TTL_MS / 1000)}`,
+                  'X-BSE-Version': version
+                }
+              });
+              await caches.default.put(edgeReq, edgeRes);
+            } catch {
+              // Non-fatal
+            }
           }
         }
       }
@@ -3478,6 +3482,8 @@ async function verifySessionToken(token, secret) {
 }
 
 async function getSessionFromRequest(request, env) {
+  // Injected by demo/worker.js, never by a request header or a production flag.
+  if (env.LOCAL_DEMO) return env.LOCAL_DEMO.user;
   const cookieHeader = request.headers.get('Cookie') || '';
   const match = cookieHeader.match(/bse_session=([^;]+)/);
   if (!match) return null;

@@ -267,6 +267,8 @@ async function getGoogleAccessToken(serviceAccountJson) {
  */
 export class FirestoreClient {
   constructor(env = {}) {
+    // Only the separate local demo entry point supplies this in-memory object.
+    if (env?.LOCAL_DEMO?.firestore) return env.LOCAL_DEMO.firestore;
     this.env = env;
     this.projectId = env.FIRESTORE_PROJECT_ID || 'black-sands-exchange-addon';
     this.databaseId = '(default)';
@@ -464,6 +466,9 @@ export class FirestoreClient {
    * Use for high-frequency read endpoints (GET /api/exchange/state, GET /api/auth/discord/me).
    */
   async getBseStateCached({ maxAgeMs = 15000, forceRefresh = false } = {}) {
+    if (this.constructor !== FirestoreClient) {
+      return this.getBseState();
+    }
     const cacheKey = this.projectId;
     const currentFetch = globalThis.fetch;
     const now = Date.now();

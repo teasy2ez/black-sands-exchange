@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
+    "dev:demo": "node scripts/dev-demo.mjs",
     "deploy": "wrangler deploy",
     "test": "node --test test/*.test.mjs",
     "backup": "node scripts/backup-restore.mjs backup",
