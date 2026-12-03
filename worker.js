@@ -27,7 +27,7 @@ import {
   syncShopEmbed,
   getChannelRouting
 } from './src/discord.js';
-import { FirestoreClient } from './src/firestore.js';
+import { FirestoreClient, getBseStateGeneration } from './src/firestore.js';
 import { handleApplicationCommand, resolveRank } from './src/commands.js';
 import { handleMessageComponent } from './src/components.js';
 import { WEEK_DAYS, getWeeklyCapConfig, applyWeeklyBoneAward } from './src/weeklyCap.js';
@@ -76,8 +76,18 @@ import {
   restoreBseStateFromBackup
 } from './src/backups.js';
 
-const AUTO_ROSTER_SYNC_INTERVAL_MS = 60 * 1000;
-let lastAutoRosterSyncCheckMs = 0;
+const STATE_HTTP_CACHE_TTL_MS = 12 * 1000;
+const serializedStateHttpCache = new Map(); // cacheKey -> { json, version, etag, expiresAt, generation, fetchRef }
+const hmacSessionKeyCache = new Map();      // secret -> CryptoKey
+
+function computeFastHash32(str) {
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
 
 /**
  * Cloudflare Worker Export
@@ -130,21 +140,33 @@ export default {
 
   async scheduled(event, env, ctx) {
     const firestore = new FirestoreClient(env);
-    ctx.waitUntil(
-      runScheduledDailyBackup(firestore).catch(err => {
+    const runCronPipeline = async () => {
+      const state = await firestore.getBseState();
+
+      try {
+        await runScheduledDailyBackup(firestore, { state });
+      } catch (err) {
         console.error('Scheduled daily backup check failed:', err);
-      })
-    );
-    ctx.waitUntil(
-      syncDiscordRoster(env, firestore, { manual: false }).catch(err => {
+      }
+
+      try {
+        await syncDiscordRoster(env, firestore, { manual: false, state });
+      } catch (err) {
         console.error('Scheduled Discord roster sync failed:', err);
-      })
-    );
-    ctx.waitUntil(
-      runScheduledArmoryTick(env, firestore).catch(err => {
+      }
+
+      try {
+        await runScheduledArmoryTick(env, firestore, { state });
+      } catch (err) {
         console.error('Scheduled Armory sync tick failed:', err);
-      })
-    );
+      }
+    };
+
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(runCronPipeline());
+    } else {
+      await runCronPipeline();
+    }
   }
 };
 
@@ -318,7 +340,7 @@ async function handleDiscordAuthMe(request, env, firestore) {
     return jsonResponse({ authenticated: false });
   }
 
-  const state = await firestore.getBseState();
+  const state = await firestore.getBseStateCached();
   const wallet = state.wallets?.[session.id] || {
     discordId: session.id,
     spendableBones: 0,
@@ -364,77 +386,173 @@ function handleLogout() {
   return jsonResponse({ success: true }, 200, headers);
 }
 
+function buildStateHttpHeaders(etag, version, status = 200) {
+  const headers = new Headers();
+  if (status !== 304) {
+    headers.set('Content-Type', 'application/json');
+  }
+  headers.set('Cache-Control', 'no-cache');
+  headers.set('ETag', etag);
+  headers.set('X-BSE-Version', version);
+  headers.set('Access-Control-Allow-Origin', '*');
+  headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, If-None-Match');
+  headers.set('Access-Control-Expose-Headers', 'ETag, X-BSE-Version');
+  return headers;
+}
+
 /**
  * Handle Central BSE Web API Calls
  */
 async function handleExchangeApi(url, request, env, firestore, ctx) {
   const path = url.pathname.replace('/api/exchange/', '');
 
-  // GET State
+  // GET State (with isolate + Edge pre-serialized caching and 304 Not Modified fast-path)
   if (path === 'state' && request.method === 'GET') {
-    const state = await firestore.getBseState();
+    const isLocalDemo = Boolean(env?.LOCAL_DEMO);
+    const forceFresh = url.searchParams.get('fresh') === '1' || url.searchParams.get('fresh') === 'true';
+    const bypassHttpCache = forceFresh || isLocalDemo;
+    const sinceParam = (url.searchParams.get('since') || '').trim();
+    const rawIfNoneMatch = (request.headers.get('If-None-Match') || '').trim();
+    const cleanIfNoneMatch = rawIfNoneMatch.replace(/^W\//, '').replace(/^"|"$/g, '').trim();
 
-    // One-time initialization for Guild Tithing config & default Guild Tithing bounty
-    if (!state.config?.tithing) {
-      state.config = state.config || {};
-      state.config.tithing = { goldAmount: 1, bonesAmount: 1 };
-      state.bounties = state.bounties || [];
-      const existingTithing = state.bounties.find(b => b.bountyType === 'tithing')
-        || state.bounties.find(b => b.id === 'bounty_guild_tithing' || String(b.title || '').trim().toLowerCase() === 'guild tithing');
-      if (existingTithing) {
-        existingTithing.bountyType = 'tithing';
-      } else {
-        state.bounties.push({
-          id: 'bounty_guild_tithing',
-          title: 'Guild Tithing',
-          description: 'Donate Gold directly to the Guild Bank Vault to support consumables, repairs, and guild operations. Claim Bones based on the current guild exchange rate.',
-          rewardBones: 1,
-          bountyType: 'tithing',
-          category: 'Economy',
-          status: 'active',
-          createdAt: new Date().toISOString()
-        });
+    const blizzardConfigured = isBlizzardConfigured(env);
+    const cacheKey = `${firestore.projectId}:${blizzardConfigured ? '1' : '0'}`;
+    const currentFetch = globalThis.fetch;
+    const currentGen = getBseStateGeneration();
+    const now = Date.now();
+
+    let entry = !bypassHttpCache ? serializedStateHttpCache.get(cacheKey) : null;
+    const isMemoryHitValid = Boolean(
+      entry &&
+      entry.fetchRef === currentFetch &&
+      entry.generation === currentGen &&
+      now < entry.expiresAt
+    );
+
+    if (!isMemoryHitValid) {
+      entry = null;
+      const edgeReq = new Request(`https://bse-state-http-cache.internal/${firestore.projectId}`);
+      if (!bypassHttpCache && typeof caches !== 'undefined' && caches?.default) {
+        try {
+          const edgeHit = await caches.default.match(edgeReq);
+          if (edgeHit) {
+            const cachedVersion = edgeHit.headers.get('X-BSE-Version') || '';
+            const cachedJson = await edgeHit.text();
+            if (cachedJson && cachedVersion) {
+              entry = {
+                json: cachedJson,
+                version: cachedVersion,
+                etag: `"${cachedVersion}"`,
+                expiresAt: now + 5000,
+                generation: currentGen,
+                fetchRef: currentFetch
+              };
+              serializedStateHttpCache.set(cacheKey, entry);
+            }
+          }
+        } catch {
+          // Ignore Edge Cache errors in non-CF environments
+        }
       }
-      state.updatedAt = new Date().toISOString();
-      await firestore.saveBseState(state);
-      if (ctx && env.DISCORD_BOT_TOKEN) {
-        ctx.waitUntil(
-          syncBountiesEmbed(env, firestore, state).catch(err => {
-            console.error('Failed initial tithing bounties embed sync:', err);
-          })
-        );
+
+      if (!entry) {
+        const state = await firestore.getBseStateCached({
+          maxAgeMs: STATE_HTTP_CACHE_TTL_MS,
+          forceRefresh: forceFresh
+        });
+
+        // One-time initialization for Guild Tithing config & default Guild Tithing bounty
+        if (!state.config?.tithing) {
+          state.config = state.config || {};
+          state.config.tithing = { goldAmount: 1, bonesAmount: 1 };
+          state.bounties = state.bounties || [];
+          const existingTithing = state.bounties.find(b => b.bountyType === 'tithing')
+            || state.bounties.find(b => b.id === 'bounty_guild_tithing' || String(b.title || '').trim().toLowerCase() === 'guild tithing');
+          if (existingTithing) {
+            existingTithing.bountyType = 'tithing';
+          } else {
+            state.bounties.push({
+              id: 'bounty_guild_tithing',
+              title: 'Guild Tithing',
+              description: 'Donate Gold directly to the Guild Bank Vault to support consumables, repairs, and guild operations. Claim Bones based on the current guild exchange rate.',
+              rewardBones: 1,
+              bountyType: 'tithing',
+              category: 'Economy',
+              status: 'active',
+              createdAt: new Date().toISOString()
+            });
+          }
+          state.updatedAt = new Date().toISOString();
+          await firestore.saveBseState(state);
+          if (ctx && env.DISCORD_BOT_TOKEN) {
+            ctx.waitUntil(
+              syncBountiesEmbed(env, firestore, state).catch(err => {
+                console.error('Failed initial tithing bounties embed sync:', err);
+              })
+            );
+          }
+        }
+
+        const armoryConfig = resolveArmoryConfig(state);
+        const payload = {
+          ...state,
+          config: {
+            ...(state.config || {}),
+            armory: armoryConfig
+          },
+          armoryStatus: {
+            configured: blizzardConfigured
+          }
+        };
+
+        const json = JSON.stringify(payload);
+        const version = `${state.updatedAt || '0'}-${computeFastHash32(json)}`;
+        const etag = `"${version}"`;
+
+        entry = {
+          json,
+          version,
+          etag,
+          expiresAt: Date.now() + STATE_HTTP_CACHE_TTL_MS,
+          generation: getBseStateGeneration(),
+          fetchRef: currentFetch
+        };
+
+        if (!isLocalDemo) {
+          serializedStateHttpCache.set(cacheKey, entry);
+          if (typeof caches !== 'undefined' && caches?.default) {
+            try {
+              const edgeRes = new Response(json, {
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Cache-Control': `public, max-age=${Math.floor(STATE_HTTP_CACHE_TTL_MS / 1000)}`,
+                  'X-BSE-Version': version
+                }
+              });
+              await caches.default.put(edgeReq, edgeRes);
+            } catch {
+              // Non-fatal
+            }
+          }
+        }
       }
     }
-
-    const now = Date.now();
-    const lastStateSyncMs = state.lastRosterSyncAt ? Date.parse(state.lastRosterSyncAt) : 0;
-    const isStale = !lastStateSyncMs || (now - lastStateSyncMs > AUTO_ROSTER_SYNC_INTERVAL_MS);
 
     if (
-      ctx &&
-      env.DISCORD_GUILD_ID &&
-      env.DISCORD_BOT_TOKEN &&
-      isStale &&
-      (now - lastAutoRosterSyncCheckMs > AUTO_ROSTER_SYNC_INTERVAL_MS)
+      !forceFresh &&
+      ((sinceParam && sinceParam === entry.version) ||
+       (cleanIfNoneMatch && cleanIfNoneMatch === entry.version))
     ) {
-      lastAutoRosterSyncCheckMs = now;
-      ctx.waitUntil(
-        syncDiscordRoster(env, firestore, { manual: false, state }).catch(err => {
-          console.error('Auto Discord roster sync failed:', err);
-        })
-      );
+      return new Response(null, {
+        status: 304,
+        headers: buildStateHttpHeaders(entry.etag, entry.version, 304)
+      });
     }
 
-    const armoryConfig = resolveArmoryConfig(state);
-    return jsonResponse({
-      ...state,
-      config: {
-        ...(state.config || {}),
-        armory: armoryConfig
-      },
-      armoryStatus: {
-        configured: isBlizzardConfigured(env)
-      }
+    return new Response(entry.json, {
+      status: 200,
+      headers: buildStateHttpHeaders(entry.etag, entry.version, 200)
     });
   }
 
@@ -442,7 +560,7 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
   if (path === 'members/search' && request.method === 'GET') {
     const query = url.searchParams.get('q') || '';
     if (!env.DISCORD_GUILD_ID || !env.DISCORD_BOT_TOKEN) {
-      const state = await firestore.getBseState();
+      const state = await firestore.getBseStateCached();
       const results = Object.values(state.wallets || {})
         .filter(w => (w.username || '').toLowerCase().includes(query.toLowerCase()) ||
                      (w.serverNickname || '').toLowerCase().includes(query.toLowerCase()) ||
@@ -977,7 +1095,7 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
     try {
       // GET Armory & API configuration health (booleans only, zero secrets)
       if (path === 'armory/status' && request.method === 'GET') {
-        const state = await firestore.getBseState();
+        const state = await firestore.getBseStateCached();
         return jsonResponse({
           configured: isBlizzardConfigured(env),
           armory: resolveArmoryConfig(state)
@@ -1008,10 +1126,11 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
       if (path === 'armory/guild-roster' && request.method === 'GET') {
         const guildSlug = url.searchParams.get('guildSlug') || '';
         const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
-        const state = await firestore.getBseState();
+        const forceRosterRefresh = Boolean(refresh && isAuthorizedOfficer);
+        const state = forceRosterRefresh ? await firestore.getBseState() : await firestore.getBseStateCached();
         const result = await getOrSyncGuildRoster({
           guildSlug,
-          forceRefresh: Boolean(refresh && isAuthorizedOfficer),
+          forceRefresh: forceRosterRefresh,
           env,
           firestore,
           state
@@ -1023,7 +1142,7 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
       if (path === 'armory/crafting' && request.method === 'GET') {
         const q = url.searchParams.get('q') || '';
         const profession = url.searchParams.get('profession') || '';
-        const state = await firestore.getBseState().catch(() => null);
+        const state = await firestore.getBseStateCached().catch(() => null);
         const result = await getGuildCraftingDirectory({ firestore, state, query: q, profession });
         return jsonResponse(result);
       }
@@ -1033,7 +1152,7 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
         const q = url.searchParams.get('q') || '';
         const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
         const pageSize = Math.min(30, Math.max(1, parseInt(url.searchParams.get('pageSize') || '24', 10) || 24));
-        const state = await firestore.getBseState();
+        const state = await firestore.getBseStateCached();
         const result = await searchAndHydrateDatabaseItems({
           query: q,
           page,
@@ -1048,7 +1167,7 @@ async function handleExchangeApi(url, request, env, firestore, ctx) {
       // GET Item Detail by numeric ID (/api/exchange/armory/item/:id)
       const itemMatch = path.match(/^armory\/item\/(\d+)$/);
       if (itemMatch && request.method === 'GET') {
-        const state = await firestore.getBseState();
+        const state = await firestore.getBseStateCached();
         const item = await getItemDetail({
           itemId: Number(itemMatch[1]),
           env,
@@ -3078,20 +3197,8 @@ async function fetchAllGuildMembers(guildId, botToken) {
 /**
  * Sync guild roster from Discord: import new members, update profiles/roles, and remove members who left
  */
-async function syncDiscordRoster(env, firestore, options = {}) {
-  if (!env.DISCORD_GUILD_ID || !env.DISCORD_BOT_TOKEN) {
-    return { success: false, skipped: true, reason: 'Missing Discord Guild ID or Bot Token' };
-  }
-
-  const members = await fetchAllGuildMembers(env.DISCORD_GUILD_ID, env.DISCORD_BOT_TOKEN);
-  if (!members.length) {
-    throw new Error('Discord returned 0 guild members; aborting sync to protect roster');
-  }
-
-  const state = options.state || await firestore.getBseState();
-  state.wallets = state.wallets || {};
-
-  const nowIso = new Date().toISOString();
+function applyDiscordMembersDiff(targetState, members, nowIso) {
+  targetState.wallets = targetState.wallets || {};
   const discordMemberIds = new Set();
 
   let newlyImported = 0;
@@ -3113,7 +3220,7 @@ async function syncDiscordRoster(env, firestore, options = {}) {
     const nextAvatarHash = m.user.avatar || null;
     const nextRoles = Array.isArray(m.roles) ? m.roles : [];
 
-    const existing = state.wallets[uid];
+    const existing = targetState.wallets[uid];
     if (existing) {
       const rolesChanged =
         (existing.roles || []).length !== nextRoles.length ||
@@ -3136,7 +3243,7 @@ async function syncDiscordRoster(env, firestore, options = {}) {
         updatedCount++;
       }
     } else {
-      state.wallets[uid] = {
+      targetState.wallets[uid] = {
         discordId: uid,
         username: nextUsername,
         globalName: nextGlobalName,
@@ -3157,7 +3264,7 @@ async function syncDiscordRoster(env, firestore, options = {}) {
     }
   }
 
-  for (const [uid, wallet] of Object.entries(state.wallets)) {
+  for (const [uid, wallet] of Object.entries(targetState.wallets)) {
     if (!discordMemberIds.has(uid)) {
       const displayName = wallet.serverNickname || wallet.globalName || wallet.username || uid;
       const spendable = wallet.spendableBones || 0;
@@ -3165,18 +3272,79 @@ async function syncDiscordRoster(env, firestore, options = {}) {
       if (removedWallets.length < 40) {
         removedWallets.push(compactWalletSnapshot(wallet));
       }
-      delete state.wallets[uid];
+      delete targetState.wallets[uid];
       removedCount++;
       leftNames.push(spendable || score ? `${displayName} (${spendable} Bones, ${score} Pts)` : displayName);
     }
   }
 
   if (removedCount > 0) {
-    pruneMissingCraftersFromCraftingState(state);
+    pruneMissingCraftersFromCraftingState(targetState);
   }
+
+  return {
+    newlyImported,
+    updatedCount,
+    removedCount,
+    joinedNames,
+    leftNames,
+    joinedIds,
+    removedWallets,
+    rosterChanged: newlyImported > 0 || removedCount > 0,
+    anyDataChanged: newlyImported > 0 || removedCount > 0 || updatedCount > 0
+  };
+}
+
+async function syncDiscordRoster(env, firestore, options = {}) {
+  if (!env.DISCORD_GUILD_ID || !env.DISCORD_BOT_TOKEN) {
+    return { success: false, skipped: true, reason: 'Missing Discord Guild ID or Bot Token' };
+  }
+
+  const members = await fetchAllGuildMembers(env.DISCORD_GUILD_ID, env.DISCORD_BOT_TOKEN);
+  if (!members.length) {
+    throw new Error('Discord returned 0 guild members; aborting sync to protect roster');
+  }
+
+  const nowIso = new Date().toISOString();
+
+  // If a pre-read state was supplied (e.g. from scheduled cron), dry-check first to avoid
+  // extra reads/writes when nothing changed, and re-read fresh state before writing if
+  // changes occurred while Discord's HTTP call was in flight (preventing stale config overwrites).
+  let state = options.state ? structuredClone(options.state) : await firestore.getBseState();
+  let diff = applyDiscordMembersDiff(state, members, nowIso);
+
+  if (!options.manual && !diff.anyDataChanged) {
+    if (options.state) {
+      options.state.lastRosterSyncAt = nowIso;
+    }
+    return {
+      success: true,
+      skippedWrite: true,
+      totalMembers: members.length,
+      importedCount: 0,
+      removedCount: 0,
+      updatedCount: 0
+    };
+  }
+
+  if (options.state) {
+    state = await firestore.getBseState();
+    diff = applyDiscordMembersDiff(state, members, nowIso);
+  }
+
+  const {
+    newlyImported,
+    updatedCount,
+    removedCount,
+    joinedNames,
+    leftNames,
+    joinedIds,
+    removedWallets,
+    rosterChanged,
+    anyDataChanged
+  } = diff;
+
   state.lastRosterSyncAt = nowIso;
-  const rosterChanged = newlyImported > 0 || removedCount > 0;
-  const anyDataChanged = rosterChanged || updatedCount > 0;
   const rosterUndoMeta = rosterChanged
     ? { kind: 'roster_sync', joinedIds: joinedIds.slice(0, 100), removedWallets }
     : undefined;
@@ -3225,8 +3393,10 @@ async function syncDiscordRoster(env, firestore, options = {}) {
   } else if (anyDataChanged) {
     state.updatedAt = nowIso;
     await firestore.saveBseState(state);
-  } else {
-    await firestore.saveBseState(state);
+  }
+
+  if (options.state && typeof options.state === 'object') {
+    Object.assign(options.state, state);
   }
 
   return {
@@ -3258,19 +3428,32 @@ async function handleSyncStandingsApi(request, env, firestore) {
 }
 
 /**
- * Session Token Signing & Verification (HMAC SHA-256)
+ * Session Token Signing & Verification (HMAC SHA-256 with module-scoped CryptoKey cache)
  */
-async function signSessionToken(payload, secret) {
+async function getHmacSessionKey(secret) {
+  let key = hmacSessionKeyCache.get(secret);
+  if (key) return key;
+
   const enc = new TextEncoder();
-  const data = JSON.stringify(payload);
-  const b64Data = Buffer.from(data).toString('base64url');
-  const key = await crypto.subtle.importKey(
+  key = await crypto.subtle.importKey(
     'raw',
     enc.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
-    ['sign']
+    ['sign', 'verify']
   );
+  if (hmacSessionKeyCache.size > 8) {
+    hmacSessionKeyCache.clear();
+  }
+  hmacSessionKeyCache.set(secret, key);
+  return key;
+}
+
+async function signSessionToken(payload, secret) {
+  const enc = new TextEncoder();
+  const data = JSON.stringify(payload);
+  const b64Data = Buffer.from(data).toString('base64url');
+  const key = await getHmacSessionKey(secret);
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(b64Data));
   const b64Sig = Buffer.from(sig).toString('base64url');
   return `${b64Data}.${b64Sig}`;
@@ -3281,13 +3464,7 @@ async function verifySessionToken(token, secret) {
   const [b64Data, b64Sig] = token.split('.');
   try {
     const enc = new TextEncoder();
-    const key = await crypto.subtle.importKey(
-      'raw',
-      enc.encode(secret),
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['verify']
-    );
+    const key = await getHmacSessionKey(secret);
     const valid = await crypto.subtle.verify(
       'HMAC',
       key,

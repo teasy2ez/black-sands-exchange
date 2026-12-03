@@ -138,35 +138,39 @@ export function toFirestoreFields(obj) {
   return { fields };
 }
 
-/**
- * Generate Google OAuth2 Access Token from Service Account JSON using Web Crypto
- */
-async function getGoogleAccessToken(serviceAccountJson) {
-  if (!serviceAccountJson) return null;
-  let sa = typeof serviceAccountJson === 'string' ? JSON.parse(serviceAccountJson) : serviceAccountJson;
-  if (!sa.client_email || !sa.private_key) return null;
+// Module-scoped caches per Cloudflare Worker isolate (avoids RSA-2048 key import + signing on every request)
+const importedPrivateKeyCache = new Map(); // keyId -> CryptoKey
+const googleAccessTokenCache = new Map();  // clientEmail -> { token, expiresAt, fetchRef }
+const inFlightTokenPromises = new Map();   // clientEmail -> Promise<string|null>
+const bseStateMemoryCache = new Map();     // projectId -> { state, expiresAt, fetchRef }
+const inFlightBseStateReads = new Map();   // projectId -> Promise<object>
+let bseStateWriteGeneration = 0;
 
-  const now = Math.floor(Date.now() / 1000);
-  const header = { alg: 'RS256', typ: 'JWT' };
-  const claim = {
-    iss: sa.client_email,
-    scope: 'https://www.googleapis.com/auth/datastore',
-    aud: 'https://oauth2.googleapis.com/token',
-    exp: now + 3600,
-    iat: now
-  };
+export function getBseStateGeneration() {
+  return bseStateWriteGeneration;
+}
 
-  const encode = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
-  const unsignedToken = `${encode(header)}.${encode(claim)}`;
+export function resetFirestoreCaches() {
+  importedPrivateKeyCache.clear();
+  googleAccessTokenCache.clear();
+  inFlightTokenPromises.clear();
+  bseStateMemoryCache.clear();
+  inFlightBseStateReads.clear();
+  bseStateWriteGeneration++;
+}
 
-  // Convert PKCS8 private key string to ArrayBuffer
-  const pem = sa.private_key
+async function getImportedServiceAccountKey(clientEmail, privateKeyPem) {
+  const cacheKey = `${clientEmail}:${privateKeyPem.length}:${privateKeyPem.slice(-32)}`;
+  const cached = importedPrivateKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const pem = privateKeyPem
     .replace(/-----BEGIN PRIVATE KEY-----/g, '')
     .replace(/-----END PRIVATE KEY-----/g, '')
     .replace(/\s+/g, '');
   const binaryDer = Buffer.from(pem, 'base64');
 
-  const privateKey = await crypto.subtle.importKey(
+  const cryptoKey = await crypto.subtle.importKey(
     'pkcs8',
     binaryDer,
     { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
@@ -174,45 +178,102 @@ async function getGoogleAccessToken(serviceAccountJson) {
     ['sign']
   );
 
-  const signature = await crypto.subtle.sign(
-    'RSASSA-PKCS1-v1_5',
-    privateKey,
-    Buffer.from(unsignedToken)
-  );
-
-  const signedJwt = `${unsignedToken}.${Buffer.from(signature).toString('base64url')}`;
-
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion: signedJwt
-    })
-  });
-
-  if (!tokenRes.ok) {
-    const err = await tokenRes.text();
-    throw new Error(`Google OAuth2 Token Error: ${err}`);
+  if (importedPrivateKeyCache.size > 8) {
+    importedPrivateKeyCache.clear();
   }
-  const tokenData = await tokenRes.json();
-  return tokenData.access_token;
+  importedPrivateKeyCache.set(cacheKey, cryptoKey);
+  return cryptoKey;
+}
+
+/**
+ * Generate or reuse cached Google OAuth2 Access Token from Service Account JSON using Web Crypto
+ */
+async function getGoogleAccessToken(serviceAccountJson) {
+  if (!serviceAccountJson) return null;
+  const sa = typeof serviceAccountJson === 'string' ? JSON.parse(serviceAccountJson) : serviceAccountJson;
+  if (!sa.client_email || !sa.private_key) return null;
+
+  const accountKey = sa.client_email;
+  const currentFetch = globalThis.fetch;
+  const nowMs = Date.now();
+  const cached = googleAccessTokenCache.get(accountKey);
+  if (cached && cached.fetchRef === currentFetch && nowMs < cached.expiresAt - 60000) {
+    return cached.token;
+  }
+
+  const existingPromise = inFlightTokenPromises.get(accountKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const mintPromise = (async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const header = { alg: 'RS256', typ: 'JWT' };
+    const claim = {
+      iss: sa.client_email,
+      scope: 'https://www.googleapis.com/auth/datastore',
+      aud: 'https://oauth2.googleapis.com/token',
+      exp: now + 3600,
+      iat: now
+    };
+
+    const encode = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+    const unsignedToken = `${encode(header)}.${encode(claim)}`;
+    const privateKey = await getImportedServiceAccountKey(sa.client_email, sa.private_key);
+
+    const signature = await crypto.subtle.sign(
+      'RSASSA-PKCS1-v1_5',
+      privateKey,
+      Buffer.from(unsignedToken)
+    );
+
+    const signedJwt = `${unsignedToken}.${Buffer.from(signature).toString('base64url')}`;
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: signedJwt
+      })
+    });
+
+    if (!tokenRes.ok) {
+      const err = await tokenRes.text();
+      throw new Error(`Google OAuth2 Token Error: ${err}`);
+    }
+    const tokenData = await tokenRes.json();
+    const expiresInSec = Number(tokenData.expires_in) || 3600;
+    googleAccessTokenCache.set(accountKey, {
+      token: tokenData.access_token,
+      expiresAt: Date.now() + expiresInSec * 1000,
+      fetchRef: currentFetch
+    });
+    return tokenData.access_token;
+  })();
+
+  inFlightTokenPromises.set(accountKey, mintPromise);
+  try {
+    return await mintPromise;
+  } finally {
+    if (inFlightTokenPromises.get(accountKey) === mintPromise) {
+      inFlightTokenPromises.delete(accountKey);
+    }
+  }
 }
 
 /**
  * BSE Firestore Client
  */
 export class FirestoreClient {
-  constructor(env) {
+  constructor(env = {}) {
     // Only the separate local demo entry point supplies this in-memory object.
-    if (env.LOCAL_DEMO?.firestore) return env.LOCAL_DEMO.firestore;
+    if (env?.LOCAL_DEMO?.firestore) return env.LOCAL_DEMO.firestore;
     this.env = env;
     this.projectId = env.FIRESTORE_PROJECT_ID || 'black-sands-exchange-addon';
     this.databaseId = '(default)';
     this.docPathPrefix = `projects/${this.projectId}/databases/${this.databaseId}/documents`;
     this.baseUrl = `https://firestore.googleapis.com/v1/${this.docPathPrefix}`;
-    this._cachedToken = null;
-    this._tokenExpiry = 0;
   }
 
   sanitizeDocId(docId) {
@@ -224,13 +285,9 @@ export class FirestoreClient {
   async getHeaders() {
     const headers = { 'Content-Type': 'application/json' };
     if (this.env.GCP_SERVICE_ACCOUNT_KEY) {
-      const now = Date.now();
-      if (!this._cachedToken || now >= this._tokenExpiry - 60000) {
-        this._cachedToken = await getGoogleAccessToken(this.env.GCP_SERVICE_ACCOUNT_KEY);
-        this._tokenExpiry = now + 3500 * 1000;
-      }
-      if (this._cachedToken) {
-        headers['Authorization'] = `Bearer ${this._cachedToken}`;
+      const token = await getGoogleAccessToken(this.env.GCP_SERVICE_ACCOUNT_KEY);
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
       }
     }
     return headers;
@@ -405,14 +462,57 @@ export class FirestoreClient {
   }
 
   /**
-   * Get BSE Central State Document
+   * Read BSE Central State with short-lived isolate caching + concurrent request coalescing.
+   * Use for high-frequency read endpoints (GET /api/exchange/state, GET /api/auth/discord/me).
    */
-  async getBseState() {
+  async getBseStateCached({ maxAgeMs = 15000, forceRefresh = false } = {}) {
+    if (this.constructor !== FirestoreClient) {
+      return this.getBseState();
+    }
+    const cacheKey = this.projectId;
+    const currentFetch = globalThis.fetch;
+    const now = Date.now();
+
+    if (!forceRefresh) {
+      const hit = bseStateMemoryCache.get(cacheKey);
+      if (hit && hit.fetchRef === currentFetch && now < hit.expiresAt) {
+        return structuredClone(hit.state);
+      }
+    }
+
+    const existingRead = !forceRefresh ? inFlightBseStateReads.get(cacheKey) : null;
+    if (existingRead) {
+      const shared = await existingRead;
+      return structuredClone(shared);
+    }
+
+    const readPromise = this._fetchLiveBseState(maxAgeMs);
+    if (!forceRefresh) {
+      inFlightBseStateReads.set(cacheKey, readPromise);
+    }
+    try {
+      const fresh = await readPromise;
+      return structuredClone(fresh);
+    } finally {
+      if (inFlightBseStateReads.get(cacheKey) === readPromise) {
+        inFlightBseStateReads.delete(cacheKey);
+      }
+    }
+  }
+
+  async _fetchLiveBseState(cacheTtlMs = 15000) {
+    const currentFetch = globalThis.fetch;
     try {
       const headers = await this.getHeaders();
       const res = await fetch(`${this.baseUrl}/exchange/bse_state`, { headers });
       if (res.status === 404) {
-        return normalizeStateObjects(this.getDefaultBseState());
+        const def = normalizeStateObjects(this.getDefaultBseState());
+        bseStateMemoryCache.set(this.projectId, {
+          state: structuredClone(def),
+          expiresAt: Date.now() + cacheTtlMs,
+          fetchRef: currentFetch
+        });
+        return def;
       }
       if (!res.ok) {
         const text = await res.text();
@@ -420,8 +520,13 @@ export class FirestoreClient {
         return normalizeStateObjects(this.getDefaultBseState());
       }
       const doc = await res.json();
-      const state = fromFirestoreDoc(doc) || this.getDefaultBseState();
-      return normalizeStateObjects(state);
+      const state = normalizeStateObjects(fromFirestoreDoc(doc) || this.getDefaultBseState());
+      bseStateMemoryCache.set(this.projectId, {
+        state: structuredClone(state),
+        expiresAt: Date.now() + cacheTtlMs,
+        fetchRef: currentFetch
+      });
+      return state;
     } catch (err) {
       console.error('Failed to get BSE state from Firestore:', err);
       return normalizeStateObjects(this.getDefaultBseState());
@@ -429,7 +534,14 @@ export class FirestoreClient {
   }
 
   /**
-   * Save BSE Central State Document
+   * Get BSE Central State Document (live read for read-modify-write mutations)
+   */
+  async getBseState() {
+    return this._fetchLiveBseState(15000);
+  }
+
+  /**
+   * Save BSE Central State Document and immediately refresh/invalidate read caches
    */
   async saveBseState(state) {
     try {
@@ -444,6 +556,20 @@ export class FirestoreClient {
       if (!res.ok) {
         const text = await res.text();
         throw new Error(`Firestore write failed [${res.status}]: ${text}`);
+      }
+
+      bseStateWriteGeneration++;
+      bseStateMemoryCache.set(this.projectId, {
+        state: structuredClone(state),
+        expiresAt: Date.now() + 15000,
+        fetchRef: globalThis.fetch
+      });
+      try {
+        if (typeof caches !== 'undefined' && caches?.default) {
+          await caches.default.delete(new Request(`https://bse-state-http-cache.internal/${this.projectId}`));
+        }
+      } catch {
+        // Non-fatal in non-CF environments
       }
       return true;
     } catch (err) {
